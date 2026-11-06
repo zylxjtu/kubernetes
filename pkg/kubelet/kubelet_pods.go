@@ -350,7 +350,18 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 				volumePath := hostPath
 				hostPath = filepath.Join(volumePath, subPath)
 
-				if subPathExists, err := hu.PathExists(hostPath); err != nil {
+				if runtime.GOOS == "windows" {
+					// Skip the existence check and SafeMakeDir below on Windows.
+					// PathExists follows every link in hostPath, and the subPath
+					// part is controlled by the pod. A link to a UNC path such as
+					// \\attacker\share makes Windows connect to that share and send
+					// the node's credentials before any validation can reject it.
+					// PrepareSafeSubpath below does this work safely instead: it
+					// walks from the volume root without following links, rejects
+					// links that leave the volume, and creates missing directories.
+					// The permission bits SafeMakeDir would apply are ignored on
+					// Windows, so nothing is lost.
+				} else if subPathExists, err := hu.PathExists(hostPath); err != nil {
 					logger.Error(nil, "Could not determine if subPath exists, will not attempt to change its permissions", "path", hostPath)
 				} else if !subPathExists {
 					// Create the sub path now because if it's auto-created later when referenced, it may have an

@@ -17,6 +17,7 @@ limitations under the License.
 package kubelet
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -156,4 +157,55 @@ func TestMakeMountsWindows(t *testing.T) {
 		},
 	}
 	assert.Equal(t, expectedMounts, mounts, "mounts of container %+v", container)
+}
+
+type subpathStatHostUtil struct {
+	hostutil.HostUtils
+	statCalled bool
+}
+
+func (hu *subpathStatHostUtil) PathExists(path string) (bool, error) {
+	hu.statCalled = true
+	return false, fmt.Errorf("unexpected subpath existence check on %q", path)
+}
+
+func TestMakeMountsWindowsSubpath(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		file bool
+	}{
+		{name: "missing directory"},
+		{name: "existing file", file: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			logger, _ := ktesting.NewTestContext(t)
+			base := t.TempDir()
+			sub := filepath.Join("nested", "subpath")
+			if test.file {
+				require.NoError(t, os.Mkdir(filepath.Join(base, "nested"), 0755))
+				require.NoError(t, os.WriteFile(filepath.Join(base, sub), nil, 0644))
+			}
+			hu := &subpathStatHostUtil{HostUtils: hostutil.NewHostUtil()}
+			container := &v1.Container{
+				Name: "test",
+				VolumeMounts: []v1.VolumeMount{{
+					Name: "disk", MountPath: `C:\mount`, SubPath: sub,
+				}},
+			}
+			volumes := kubecontainer.VolumeMap{
+				"disk": kubecontainer.VolumeInfo{Mounter: &stubVolume{path: base}},
+			}
+			mounts, cleanup, err := makeMounts(logger, &v1.Pod{}, t.TempDir(), container,
+				"test", "", nil, volumes, hu, subpath.New(nil), nil, false, nil)
+			require.NotNil(t, cleanup)
+			defer cleanup()
+			require.NoError(t, err)
+			require.False(t, hu.statCalled, "existence must be checked only during safe traversal")
+			require.Len(t, mounts, 1)
+			require.Equal(t, filepath.Join(base, sub), mounts[0].HostPath)
+			info, err := os.Stat(mounts[0].HostPath)
+			require.NoError(t, err)
+			require.Equal(t, !test.file, info.IsDir())
+		})
+	}
 }

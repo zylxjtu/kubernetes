@@ -19,527 +19,253 @@ limitations under the License.
 package subpath
 
 import (
-	"fmt"
-	"io/ioutil"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"unicode/utf16"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/windows"
 )
 
-func makeLink(link, target string) error {
-	if output, err := exec.Command("cmd", "/c", "mklink", "/D", link, target).CombinedOutput(); err != nil {
-		return fmt.Errorf("mklink failed: %v, link(%q) target(%q) output: %q", err, link, target, string(output))
-	}
-	return nil
+// mklink does not probe the target, so UNC targets are never contacted.
+func mklink(t *testing.T, flag, link, target string) {
+	t.Helper()
+	out, err := exec.Command("cmd", "/c", "mklink", flag, link, target).CombinedOutput()
+	require.NoError(t, err, string(out))
 }
 
-func TestDoSafeMakeDir(t *testing.T) {
-	base, err := ioutil.TempDir("", "TestDoSafeMakeDir")
-	if err != nil {
-		t.Fatalf("failed to create temporary directory: %v", err)
-	}
-
-	defer os.RemoveAll(base)
-
-	testingVolumePath := filepath.Join(base, "testingVolumePath")
-	os.MkdirAll(testingVolumePath, 0755)
-	defer os.RemoveAll(testingVolumePath)
-
-	tests := []struct {
-		volumePath    string
-		subPath       string
-		expectError   bool
-		symlinkTarget string
+func TestPrepareSafeSubpath(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		path      string
+		link      string // created as `mklink /D` (or /J) link -> target
+		target    string // $BASE and $OUT are replaced
+		junction  bool
+		want      string
+		wantFile  bool
+		wantError string
 	}{
-		{
-			volumePath:    testingVolumePath,
-			subPath:       ``,
-			expectError:   true,
-			symlinkTarget: "",
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `x`),
-			expectError:   false,
-			symlinkTarget: "",
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `a\b\c\d`),
-			expectError:   false,
-			symlinkTarget: "",
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `symlink`),
-			expectError:   false,
-			symlinkTarget: base,
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `symlink\c\d`),
-			expectError:   true,
-			symlinkTarget: "",
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `symlink\y926`),
-			expectError:   true,
-			symlinkTarget: "",
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `a\b\symlink`),
-			expectError:   false,
-			symlinkTarget: base,
-		},
-		{
-			volumePath:    testingVolumePath,
-			subPath:       filepath.Join(testingVolumePath, `a\x\symlink`),
-			expectError:   false,
-			symlinkTarget: filepath.Join(testingVolumePath, `a`),
-		},
-	}
-
-	for _, test := range tests {
-		if len(test.volumePath) > 0 && len(test.subPath) > 0 && len(test.symlinkTarget) > 0 {
-			// make all parent sub directories
-			if parent := filepath.Dir(test.subPath); parent != "." {
-				os.MkdirAll(parent, 0755)
-			}
-
-			// make last element as symlink
-			linkPath := test.subPath
-			if _, err := os.Stat(linkPath); err != nil && os.IsNotExist(err) {
-				if err := makeLink(linkPath, test.symlinkTarget); err != nil {
-					t.Fatalf("unexpected error: %v", fmt.Errorf("mklink link(%q) target(%q) error: %q", linkPath, test.symlinkTarget, err))
+		{name: "volume root", path: ".", want: "."},
+		{name: "existing directory", path: `dir\child`, want: `dir\child`},
+		{name: "existing file", path: "file", want: "file", wantFile: true},
+		{name: "missing directories", path: `new\nested`, want: `new\nested`},
+		{name: "absolute link", path: "l", link: "l", target: `$BASE\dir`, want: "dir"},
+		{name: "relative link", path: `dir\l\child`, link: `dir\l`, target: `..\dir`, want: `dir\child`},
+		{name: "junction", path: `l\child`, link: "l", target: `$BASE\dir`, junction: true, want: `dir\child`},
+		{name: "create through link", path: `l\new`, link: "l", target: `$BASE\dir`, want: `dir\new`},
+		{name: "outside link", path: `l\new`, link: "l", target: `$OUT`, wantError: "outside the volume"},
+		{name: "relative outside link", path: "l", link: "l", target: `..\out`, wantError: "not a local path"},
+		{name: "UNC link", path: `l\child`, link: "l", target: `\\127.0.0.1\share`, wantError: "not a local path"},
+		{name: "device UNC link", path: "l", link: "l", target: `\\?\UNC\127.0.0.1\share`, wantError: "not a local path"},
+		{name: "lowercase device UNC link", path: "l", link: "l", target: `\\?\unc\127.0.0.1\share`, wantError: "not a local path"},
+		{name: "link loop", path: "l", link: "l", target: "l", wantError: "too many links"},
+		{name: "escaping path", path: `..\out`, wantError: "not a local path"},
+		{name: "reserved name", path: "NUL", wantError: "not a local path"},
+		{name: "stream", path: "file:stream", wantError: "not a local path"},
+		{name: "trailing dot", path: `dir.\child`, wantError: "ambiguous path component"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := t.TempDir()
+			base, out := filepath.Join(root, "volume"), filepath.Join(root, "out")
+			require.NoError(t, os.MkdirAll(filepath.Join(base, "dir", "child"), 0755))
+			require.NoError(t, os.Mkdir(out, 0755))
+			require.NoError(t, os.WriteFile(filepath.Join(base, "file"), nil, 0644))
+			if test.link != "" {
+				target := os.Expand(test.target, func(v string) string { return map[string]string{"BASE": base, "OUT": out}[v] })
+				flag := "/D"
+				if test.junction {
+					flag = "/J"
 				}
+				mklink(t, flag, filepath.Join(base, test.link), target)
 			}
-		}
 
-		err := doSafeMakeDir(test.subPath, test.volumePath, os.FileMode(0755))
-		if test.expectError {
-			assert.NotNil(t, err, "Expect error during doSafeMakeDir(%s, %s)", test.subPath, test.volumePath)
-			continue
-		}
-		assert.Nil(t, err, "Expect no error during doSafeMakeDir(%s, %s)", test.subPath, test.volumePath)
-		if _, err := os.Stat(test.subPath); os.IsNotExist(err) {
-			t.Errorf("subPath should exists after doSafeMakeDir(%s, %s)", test.subPath, test.volumePath)
-		}
-	}
-}
+			path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: filepath.Join(base, test.path)})
+			require.NotNil(t, cleanup)
+			t.Cleanup(cleanup) // runs before TempDir removal, which fails on leaked handles
+			mkdirErr := (&subpath{}).SafeMakeDir(test.path, base, 0755)
 
-func TestLockAndCheckSubPath(t *testing.T) {
-	base, err := ioutil.TempDir("", "TestLockAndCheckSubPath")
-	if err != nil {
-		t.Fatalf("failed to create temporary directory: %v", err)
-	}
-
-	defer os.RemoveAll(base)
-
-	testingVolumePath := filepath.Join(base, "testingVolumePath")
-
-	tests := []struct {
-		volumePath          string
-		subPath             string
-		expectedHandleCount int
-		expectError         bool
-		symlinkTarget       string
-	}{
-		{
-			volumePath:          `c:\`,
-			subPath:             ``,
-			expectedHandleCount: 0,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          ``,
-			subPath:             `a`,
-			expectedHandleCount: 0,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a`),
-			expectedHandleCount: 1,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\d`),
-			expectedHandleCount: 4,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `symlink`),
-			expectedHandleCount: 0,
-			expectError:         true,
-			symlinkTarget:       base,
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\symlink`),
-			expectedHandleCount: 0,
-			expectError:         true,
-			symlinkTarget:       base,
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\d\symlink`),
-			expectedHandleCount: 2,
-			expectError:         false,
-			symlinkTarget:       filepath.Join(testingVolumePath, `a\b`),
-		},
-	}
-
-	for _, test := range tests {
-		if len(test.volumePath) > 0 && len(test.subPath) > 0 {
-			os.MkdirAll(test.volumePath, 0755)
-			if len(test.symlinkTarget) == 0 {
-				// make all intermediate sub directories
-				os.MkdirAll(test.subPath, 0755)
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				require.ErrorContains(t, mkdirErr, test.wantError)
 			} else {
-				// make all parent sub directories
-				if parent := filepath.Dir(test.subPath); parent != "." {
-					os.MkdirAll(parent, 0755)
-				}
-
-				// make last element as symlink
-				linkPath := test.subPath
-				if _, err := os.Stat(linkPath); err != nil && os.IsNotExist(err) {
-					if err := makeLink(linkPath, test.symlinkTarget); err != nil {
-						t.Fatalf("unexpected error: %v", fmt.Errorf("mklink link(%q) target(%q) error: %q", linkPath, test.symlinkTarget, err))
-					}
+				require.NoError(t, err)
+				require.Equal(t, filepath.Join(base, test.want), path)
+				info, err := os.Lstat(path)
+				require.NoError(t, err)
+				require.Equal(t, test.wantFile, !info.IsDir())
+				if test.wantFile {
+					require.ErrorContains(t, mkdirErr, "not a directory")
+				} else {
+					require.NoError(t, mkdirErr)
 				}
 			}
-		}
-
-		fileHandles, err := lockAndCheckSubPath(test.volumePath, test.subPath)
-		unlockPath(fileHandles)
-		assert.Equal(t, test.expectedHandleCount, len(fileHandles))
-		if test.expectError {
-			assert.NotNil(t, err, "Expect error during LockAndCheckSubPath(%s, %s)", test.volumePath, test.subPath)
-			continue
-		}
-		assert.Nil(t, err, "Expect no error during LockAndCheckSubPath(%s, %s)", test.volumePath, test.subPath)
-	}
-
-	// remove dir will happen after closing all file handles
-	assert.Nil(t, os.RemoveAll(testingVolumePath), "Expect no error during remove dir %s", testingVolumePath)
-}
-
-func TestLockAndCheckSubPathWithoutSymlink(t *testing.T) {
-	base, err := ioutil.TempDir("", "TestLockAndCheckSubPathWithoutSymlink")
-	if err != nil {
-		t.Fatalf("failed to create temporary directory: %v", err)
-	}
-
-	defer os.RemoveAll(base)
-
-	testingVolumePath := filepath.Join(base, "testingVolumePath")
-
-	tests := []struct {
-		volumePath          string
-		subPath             string
-		expectedHandleCount int
-		expectError         bool
-		symlinkTarget       string
-	}{
-		{
-			volumePath:          `c:\`,
-			subPath:             ``,
-			expectedHandleCount: 0,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          ``,
-			subPath:             `a`,
-			expectedHandleCount: 0,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a`),
-			expectedHandleCount: 1,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\d`),
-			expectedHandleCount: 4,
-			expectError:         false,
-			symlinkTarget:       "",
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `symlink`),
-			expectedHandleCount: 1,
-			expectError:         true,
-			symlinkTarget:       base,
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\symlink`),
-			expectedHandleCount: 4,
-			expectError:         true,
-			symlinkTarget:       base,
-		},
-		{
-			volumePath:          testingVolumePath,
-			subPath:             filepath.Join(testingVolumePath, `a\b\c\d\symlink`),
-			expectedHandleCount: 5,
-			expectError:         true,
-			symlinkTarget:       filepath.Join(testingVolumePath, `a\b`),
-		},
-	}
-
-	for _, test := range tests {
-		if len(test.volumePath) > 0 && len(test.subPath) > 0 {
-			os.MkdirAll(test.volumePath, 0755)
-			if len(test.symlinkTarget) == 0 {
-				// make all intermediate sub directories
-				os.MkdirAll(test.subPath, 0755)
-			} else {
-				// make all parent sub directories
-				if parent := filepath.Dir(test.subPath); parent != "." {
-					os.MkdirAll(parent, 0755)
-				}
-
-				// make last element as symlink
-				linkPath := test.subPath
-				if _, err := os.Stat(linkPath); err != nil && os.IsNotExist(err) {
-					if err := makeLink(linkPath, test.symlinkTarget); err != nil {
-						t.Fatalf("unexpected error: %v", fmt.Errorf("mklink link(%q) target(%q) error: %q", linkPath, test.symlinkTarget, err))
-					}
-				}
-			}
-		}
-
-		fileHandles, err := lockAndCheckSubPathWithoutSymlink(test.volumePath, test.subPath)
-		unlockPath(fileHandles)
-		assert.Equal(t, test.expectedHandleCount, len(fileHandles))
-		if test.expectError {
-			assert.NotNil(t, err, "Expect error during LockAndCheckSubPath(%s, %s)", test.volumePath, test.subPath)
-			continue
-		}
-		assert.Nil(t, err, "Expect no error during LockAndCheckSubPath(%s, %s)", test.volumePath, test.subPath)
-	}
-
-	// remove dir will happen after closing all file handles
-	assert.Nil(t, os.RemoveAll(testingVolumePath), "Expect no error during remove dir %s", testingVolumePath)
-}
-
-func TestFindExistingPrefix(t *testing.T) {
-	base, err := ioutil.TempDir("", "TestFindExistingPrefix")
-	if err != nil {
-		t.Fatalf("failed to create temporary directory: %v", err)
-	}
-
-	defer os.RemoveAll(base)
-
-	testingVolumePath := filepath.Join(base, "testingVolumePath")
-
-	tests := []struct {
-		base                    string
-		pathname                string
-		expectError             bool
-		expectedExistingPath    string
-		expectedToCreateDirs    []string
-		createSubPathBeforeTest bool
-	}{
-		{
-			base:                    `c:\tmp\a`,
-			pathname:                `c:\tmp\b`,
-			expectError:             true,
-			expectedExistingPath:    "",
-			expectedToCreateDirs:    []string{},
-			createSubPathBeforeTest: false,
-		},
-		{
-			base:                    ``,
-			pathname:                `c:\tmp\b`,
-			expectError:             true,
-			expectedExistingPath:    "",
-			expectedToCreateDirs:    []string{},
-			createSubPathBeforeTest: false,
-		},
-		{
-			base:                    `c:\tmp\a`,
-			pathname:                `d:\tmp\b`,
-			expectError:             true,
-			expectedExistingPath:    "",
-			expectedToCreateDirs:    []string{},
-			createSubPathBeforeTest: false,
-		},
-		{
-			base:                    testingVolumePath,
-			pathname:                testingVolumePath,
-			expectError:             false,
-			expectedExistingPath:    testingVolumePath,
-			expectedToCreateDirs:    []string{},
-			createSubPathBeforeTest: false,
-		},
-		{
-			base:                    testingVolumePath,
-			pathname:                filepath.Join(testingVolumePath, `a\b`),
-			expectError:             false,
-			expectedExistingPath:    filepath.Join(testingVolumePath, `a\b`),
-			expectedToCreateDirs:    []string{},
-			createSubPathBeforeTest: true,
-		},
-		{
-			base:                    testingVolumePath,
-			pathname:                filepath.Join(testingVolumePath, `a\b\c\`),
-			expectError:             false,
-			expectedExistingPath:    filepath.Join(testingVolumePath, `a\b`),
-			expectedToCreateDirs:    []string{`c`},
-			createSubPathBeforeTest: false,
-		},
-		{
-			base:                    testingVolumePath,
-			pathname:                filepath.Join(testingVolumePath, `a\b\c\d`),
-			expectError:             false,
-			expectedExistingPath:    filepath.Join(testingVolumePath, `a\b`),
-			expectedToCreateDirs:    []string{`c`, `d`},
-			createSubPathBeforeTest: false,
-		},
-	}
-
-	for _, test := range tests {
-		if test.createSubPathBeforeTest {
-			os.MkdirAll(test.pathname, 0755)
-		}
-
-		existingPath, toCreate, err := findExistingPrefix(test.base, test.pathname)
-		if test.expectError {
-			assert.NotNil(t, err, "Expect error during findExistingPrefix(%s, %s)", test.base, test.pathname)
-			continue
-		}
-		assert.Nil(t, err, "Expect no error during findExistingPrefix(%s, %s)", test.base, test.pathname)
-
-		assert.Equal(t, test.expectedExistingPath, existingPath, "Expect result not equal with findExistingPrefix(%s, %s) return: %q, expected: %q",
-			test.base, test.pathname, existingPath, test.expectedExistingPath)
-
-		assert.Equal(t, test.expectedToCreateDirs, toCreate, "Expect result not equal with findExistingPrefix(%s, %s) return: %q, expected: %q",
-			test.base, test.pathname, toCreate, test.expectedToCreateDirs)
-
-	}
-	// remove dir will happen after closing all file handles
-	assert.Nil(t, os.RemoveAll(testingVolumePath), "Expect no error during remove dir %s", testingVolumePath)
-}
-
-func TestIsDriveLetterorEmptyPath(t *testing.T) {
-	tests := []struct {
-		path           string
-		expectedResult bool
-	}{
-		{
-			path:           ``,
-			expectedResult: true,
-		},
-		{
-			path:           `\tmp`,
-			expectedResult: false,
-		},
-		{
-			path:           `c:\tmp`,
-			expectedResult: false,
-		},
-		{
-			path:           `c:\\`,
-			expectedResult: true,
-		},
-		{
-			path:           `c:\`,
-			expectedResult: true,
-		},
-		{
-			path:           `c:`,
-			expectedResult: true,
-		},
-	}
-
-	for _, test := range tests {
-		result := isDriveLetterorEmptyPath(test.path)
-		assert.Equal(t, test.expectedResult, result, "Expect result not equal with isDriveLetterorEmptyPath(%s) return: %t, expected: %t",
-			test.path, result, test.expectedResult)
+			entries, err := os.ReadDir(out)
+			require.NoError(t, err)
+			require.Empty(t, entries, "must not create anything outside the volume")
+		})
 	}
 }
 
-func TestIsDeviceOrUncPath(t *testing.T) {
-	tests := []struct {
-		path           string
-		expectedResult bool
-	}{
-		{
-			// ordinary local path must be resolvable
-			path:           `c:\tmp\foo`,
-			expectedResult: false,
-		},
-		{
-			// empty path is not a device/UNC path
-			path:           ``,
-			expectedResult: false,
-		},
-		{
-			// UNC network path: must be refused so it is never followed,
-			// otherwise resolving it triggers forced NTLM authentication.
-			path:           `\\attacker\share`,
-			expectedResult: true,
-		},
-		{
-			// UNC network path referenced by IP
-			path:           `\\127.0.0.1\share\dir`,
-			expectedResult: true,
-		},
-		{
-			// forward-slash UNC form: evalSymlink normalizes "/" to "\" via
-			// mount.NormalizeWindowsPath before this check, but asserting it
-			// here guards against callers that pass an unnormalized target.
-			path:           `//attacker/share`,
-			expectedResult: true,
-		},
-		{
-			// device-form UNC path (extended-length prefix)
-			path:           `\\?\UNC\server\share`,
-			expectedResult: true,
-		},
-		{
-			// device namespace path
-			path:           `\\.\PhysicalDrive0`,
-			expectedResult: true,
-		},
-		{
-			// extended-length local path
-			path:           `\\?\c:\tmp`,
-			expectedResult: true,
-		},
-		{
-			// stripped device-form UNC path
-			path:           `UNC\server\share`,
-			expectedResult: true,
-		},
-		{
-			// volume GUID path
-			path:           `Volume{00000000-0000-0000-0000-000000000000}\`,
-			expectedResult: true,
-		},
-	}
+func TestPrepareSafeSubpathVolumeLink(t *testing.T) {
+	// Like a CSI volume: the volume path is a link to the real directory, and
+	// absolute links inside may name the volume by either path.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
+	realDir, volume := filepath.Join(root, "real"), filepath.Join(root, "volume")
+	require.NoError(t, os.MkdirAll(filepath.Join(realDir, "dir"), 0755))
+	mklink(t, "/D", volume, realDir)
+	mklink(t, "/D", filepath.Join(realDir, "a"), filepath.Join(volume, "dir"))
+	mklink(t, "/D", filepath.Join(realDir, "b"), filepath.Join(realDir, "dir"))
 
-	for _, test := range tests {
-		result := isDeviceOrUncPath(test.path)
-		assert.Equal(t, test.expectedResult, result, "Expect result not equal with isDeviceOrUncPath(%s) return: %t, expected: %t",
-			test.path, result, test.expectedResult)
+	for _, link := range []string{"a", "b"} {
+		path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: volume, Path: filepath.Join(volume, link)})
+		require.NotNil(t, cleanup)
+		t.Cleanup(cleanup)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(volume, "dir"), path)
 	}
+}
+
+func TestPrepareSafeSubpathLocks(t *testing.T) {
+	base := t.TempDir()
+	dir := filepath.Join(base, "dir")
+	require.NoError(t, os.Mkdir(dir, 0755))
+	link := filepath.Join(base, "l")
+	mklink(t, "/D", link, dir)
+	path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: filepath.Join(link, "child")})
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(dir, "child"), path)
+	require.Error(t, os.Rename(dir, dir+"2"), "locked directory must not be replaceable")
+	require.Error(t, os.Remove(path), "locked directory must not be removable")
+	require.NoError(t, os.Remove(link), "links not on the returned path must not stay locked")
+	cleanup()
+	require.NoError(t, os.Remove(path))
+}
+
+func TestPrepareSafeSubpathAtomicWriterLayout(t *testing.T) {
+	// ConfigMap, Secret and projected volumes look like this; see AtomicWriter.
+	base := t.TempDir()
+	ts := filepath.Join(base, "..2026_01_01_00_00_00.000000000")
+	require.NoError(t, os.MkdirAll(filepath.Join(ts, "dir"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(ts, "key"), nil, 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(ts, "dir", "key"), nil, 0644))
+	require.NoError(t, os.Symlink(filepath.Base(ts), filepath.Join(base, "..data")))
+	require.NoError(t, os.Symlink(`..data\key`, filepath.Join(base, "key")))
+	require.NoError(t, os.Symlink(`..data\dir`, filepath.Join(base, "dir")))
+
+	for _, sub := range []string{"key", `dir\key`} {
+		path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: filepath.Join(base, sub)})
+		require.NotNil(t, cleanup)
+		t.Cleanup(cleanup)
+		require.NoError(t, err)
+		require.Equal(t, filepath.Join(ts, sub), path)
+	}
+}
+
+func TestPrepareSafeSubpathOtherReparsePoint(t *testing.T) {
+	// Reparse points that are not name surrogates, e.g. deduplicated files,
+	// are regular files to callers and must not be rejected as links.
+	base := t.TempDir()
+	file := filepath.Join(base, "file")
+	require.NoError(t, os.WriteFile(file, nil, 0644))
+	// REPARSE_GUID_DATA_BUFFER with a third-party tag and no data.
+	setReparsePoint := func(code uint32) error {
+		p, err := windows.UTF16PtrFromString(file)
+		if err != nil {
+			return err
+		}
+		h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(h)
+		buf := make([]byte, 24)
+		binary.LittleEndian.PutUint32(buf, 0x00000123)
+		buf[8] = 1 // non-zero GUID
+		return windows.DeviceIoControl(h, code, &buf[0], uint32(len(buf)), nil, 0, nil, nil)
+	}
+	require.NoError(t, setReparsePoint(windows.FSCTL_SET_REPARSE_POINT))
+	// Runs after the handles are closed; TempDir may not delete unknown tags.
+	t.Cleanup(func() { require.NoError(t, setReparsePoint(windows.FSCTL_DELETE_REPARSE_POINT)) })
+	fi, err := os.Lstat(file)
+	require.NoError(t, err)
+	require.Zero(t, fi.Mode()&(os.ModeSymlink|os.ModeIrregular), "Go must not treat the test file as a link")
+
+	path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: file})
+	require.NotNil(t, cleanup)
+	t.Cleanup(cleanup)
+	require.NoError(t, err)
+	require.Equal(t, file, path)
+}
+
+func TestPrepareSafeSubpathRejectsWritableLink(t *testing.T) {
+	// A link already open for writing could be retargeted after validation,
+	// so it must fail with a sharing violation instead of being followed.
+	base := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(base, "dir"), 0755))
+	link := filepath.Join(base, "l")
+	mklink(t, "/D", link, filepath.Join(base, "dir"))
+	p, err := windows.UTF16PtrFromString(link)
+	require.NoError(t, err)
+	writer, err := windows.CreateFile(p, windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	require.NoError(t, err)
+	defer windows.CloseHandle(writer)
+
+	_, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: link})
+	t.Cleanup(cleanup)
+	require.ErrorIs(t, err, windows.STATUS_SHARING_VIOLATION)
+}
+
+func encodeReparsePoint(tag, flags uint32, target string) []byte {
+	name := utf16.Encode([]rune(target))
+	pathBuffer := 16
+	if tag == windows.IO_REPARSE_TAG_SYMLINK {
+		pathBuffer = 20
+	}
+	b := make([]byte, pathBuffer+2*len(name)+4)
+	binary.LittleEndian.PutUint32(b, tag)
+	binary.LittleEndian.PutUint16(b[10:], uint16(2*len(name)))
+	if tag == windows.IO_REPARSE_TAG_SYMLINK {
+		binary.LittleEndian.PutUint32(b[16:], flags)
+	}
+	for i, c := range name {
+		binary.LittleEndian.PutUint16(b[pathBuffer+2*i:], c)
+	}
+	return b
+}
+
+func FuzzDecodeReparsePoint(f *testing.F) {
+	f.Add(encodeReparsePoint(windows.IO_REPARSE_TAG_SYMLINK, symlinkFlagRelative, `..\dir`))
+	f.Add(encodeReparsePoint(windows.IO_REPARSE_TAG_MOUNT_POINT, 0, `\??\C:\dir`))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		_, _, _ = decodeReparsePoint(b) // must not panic
+	})
+}
+
+func TestDecodeReparsePoint(t *testing.T) {
+	target, relative, err := decodeReparsePoint(encodeReparsePoint(windows.IO_REPARSE_TAG_SYMLINK, symlinkFlagRelative, `..\dir`))
+	require.NoError(t, err)
+	require.Equal(t, `..\dir`, target)
+	require.True(t, relative)
+
+	target, relative, err = decodeReparsePoint(encodeReparsePoint(windows.IO_REPARSE_TAG_MOUNT_POINT, 0, `\??\C:\dir`))
+	require.NoError(t, err)
+	require.Equal(t, `\??\C:\dir`, target)
+	require.False(t, relative)
+
+	_, _, err = decodeReparsePoint(encodeReparsePoint(0x80000017, 0, "x"))
+	require.ErrorContains(t, err, "unsupported reparse tag")
+
+	b := encodeReparsePoint(windows.IO_REPARSE_TAG_SYMLINK, 0, "x")
+	_, _, err = decodeReparsePoint(b[:19])
+	require.ErrorContains(t, err, "truncated")
+	binary.LittleEndian.PutUint16(b[8:], 0xFFFF)
+	_, _, err = decodeReparsePoint(b)
+	require.ErrorContains(t, err, "truncated")
 }

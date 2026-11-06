@@ -19,20 +19,28 @@ limitations under the License.
 package subpath
 
 import (
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
+	"unicode/utf16"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 )
 
-// MaxPathLength is the maximum length of Windows path. Normally, it is 260, but if long path is enable,
-// the max number is 32,767
-const MaxPathLength = 32767
+const (
+	maxLinks = 255
+	// SYMLINK_FLAG_RELATIVE from ntifs.h, not exported by x/sys/windows.
+	symlinkFlagRelative = 1
+	// Reparse tags with this bit redirect to another name, like links do.
+	// See IsReparseTagNameSurrogate in winnt.h.
+	nameSurrogate = 0x20000000
+)
 
 type subpath struct{}
 
@@ -41,225 +49,13 @@ func New(mount.Interface) Interface {
 	return &subpath{}
 }
 
-// isDriveLetterPath returns true if the given path is empty or it ends with ":" or ":\" or ":\\"
-func isDriveLetterorEmptyPath(path string) bool {
-	if path == "" || strings.HasSuffix(path, ":\\\\") || strings.HasSuffix(path, ":") || strings.HasSuffix(path, ":\\") {
-		return true
-	}
-	return false
-}
-
-// isDeviceOrUncPath returns true if the given path name starts with "Volume"
-// (a volume GUID path), "UNC" (a device-form UNC path with the "\\?\" prefix
-// stripped), or "\\" / "//" (any device-namespace path such as "\\?\", "\\.\"
-// or a UNC network path "\\server\share"). Otherwise, it returns false.
-//
-// Any path beginning with "\\" must not be resolved/followed: touching a remote
-// UNC target causes Windows to open an SMB session and automatically send the
-// node's credentials, enabling forced NTLM authentication (MITRE ATT&CK T1187).
-// The previous implementation only matched the "\\?\" and "\\.\" device forms
-// and let ordinary UNC paths like "\\attacker\share" through. The forward-slash
-// form is matched too so the check holds for callers that pass an unnormalized
-// path (e.g. a symlink target read before mount.NormalizeWindowsPath runs).
-func isDeviceOrUncPath(path string) bool {
-	if strings.HasPrefix(path, "Volume") || strings.HasPrefix(path, "UNC") || strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//") {
-		return true
-	}
-	return false
-}
-
-// getUpperPath removes the last level of directory.
-func getUpperPath(path string) string {
-	sep := fmt.Sprintf("%c", filepath.Separator)
-	upperpath := strings.TrimSuffix(path, sep)
-	return filepath.Dir(upperpath)
-}
-
-// Check whether a directory/file is a link type or not
-// LinkType could be SymbolicLink, Junction, or HardLink
-func isLinkPath(path string) (bool, error) {
-	cmd := exec.Command("powershell", "/c", "$ErrorActionPreference = 'Stop'; (Get-Item -Force -LiteralPath $env:linkpath).LinkType")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("linkpath=%s", path))
-	klog.V(8).Infof("Executing command: %q", cmd.String())
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(string(output)) != "" {
-		return true, nil
-	}
-	return false, nil
-}
-
-// evalSymlink returns the path name after the evaluation of any symbolic links.
-// If the path after evaluation is a device path or network connection, the original path is returned
-func evalSymlink(path string) (string, error) {
-	path = mount.NormalizeWindowsPath(path)
-	if isDeviceOrUncPath(path) || isDriveLetterorEmptyPath(path) {
-		klog.V(4).Infof("Path '%s' is not a symlink, return its original form.", path)
-		return path, nil
-	}
-	upperpath := path
-	base := ""
-	for i := 0; i < MaxPathLength; i++ {
-		isLink, err := isLinkPath(upperpath)
-		if err != nil {
-			return "", err
-		}
-		if isLink {
-			break
-		}
-		// continue to check next layer
-		base = filepath.Join(filepath.Base(upperpath), base)
-		upperpath = getUpperPath(upperpath)
-		if isDriveLetterorEmptyPath(upperpath) {
-			klog.V(4).Infof("Path '%s' is not a symlink, return its original form.", path)
-			return path, nil
-		}
-	}
-	// This command will give the target path of a given symlink
-	// The -Force parameter will allow Get-Item to also evaluate hidden folders, like AppData.
-	cmd := exec.Command("powershell", "/c", "$ErrorActionPreference = 'Stop'; (Get-Item -Force -LiteralPath $env:linkpath).Target")
-	cmd.Env = append(os.Environ(), fmt.Sprintf("linkpath=%s", upperpath))
-	klog.V(8).Infof("Executing command: %q", cmd.String())
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		return "", err
-	}
-	klog.V(4).Infof("evaluate path %s: symlink from %s to %s", path, upperpath, string(output))
-	linkedPath := strings.TrimSpace(string(output))
-	if linkedPath == "" || isDeviceOrUncPath(linkedPath) {
-		klog.V(4).Infof("Path '%s' has a target %s. Return its original form.", path, linkedPath)
-		return path, nil
-	}
-	// If the target is not an absolute path, join iit with the current upperpath
-	if !filepath.IsAbs(linkedPath) {
-		linkedPath = filepath.Join(getUpperPath(upperpath), linkedPath)
-	}
-	nextLink, err := evalSymlink(linkedPath)
-	if err != nil {
-		return path, err
-	}
-	return filepath.Join(nextLink, base), nil
-}
-
-// check whether hostPath is within volume path
-// this func will lock all intermediate subpath directories, need to close handle outside of this func after container started
-func lockAndCheckSubPath(volumePath, hostPath string) ([]uintptr, error) {
-	if len(volumePath) == 0 || len(hostPath) == 0 {
-		return []uintptr{}, nil
-	}
-
-	finalSubPath, err := evalSymlink(hostPath)
-	if err != nil {
-		return []uintptr{}, fmt.Errorf("cannot evaluate link %s: %s", hostPath, err)
-	}
-
-	finalVolumePath, err := evalSymlink(volumePath)
-	if err != nil {
-		return []uintptr{}, fmt.Errorf("cannot read link %s: %s", volumePath, err)
-	}
-
-	return lockAndCheckSubPathWithoutSymlink(finalVolumePath, finalSubPath)
-}
-
-// lock all intermediate subPath directories and check they are all within volumePath
-// volumePath & subPath should not contain any symlink, otherwise it will return error
-func lockAndCheckSubPathWithoutSymlink(volumePath, subPath string) ([]uintptr, error) {
-	if len(volumePath) == 0 || len(subPath) == 0 {
-		return []uintptr{}, nil
-	}
-
-	// get relative path to volumePath
-	relSubPath, err := filepath.Rel(volumePath, subPath)
-	if err != nil {
-		return []uintptr{}, fmt.Errorf("Rel(%s, %s) error: %v", volumePath, subPath, err)
-	}
-	if mount.StartsWithBackstep(relSubPath) {
-		return []uintptr{}, fmt.Errorf("SubPath %q not within volume path %q", subPath, volumePath)
-	}
-
-	if relSubPath == "." {
-		// volumePath and subPath are equal
-		return []uintptr{}, nil
-	}
-
-	fileHandles := []uintptr{}
-	var errorResult error
-
-	currentFullPath := volumePath
-	dirs := strings.Split(relSubPath, string(os.PathSeparator))
-	for _, dir := range dirs {
-		// lock intermediate subPath directory first
-		currentFullPath = filepath.Join(currentFullPath, dir)
-		handle, err := lockPath(currentFullPath)
-		if err != nil {
-			errorResult = fmt.Errorf("cannot lock path %s: %s", currentFullPath, err)
-			break
-		}
-		fileHandles = append(fileHandles, handle)
-
-		// make sure intermediate subPath directory does not contain symlink any more
-		stat, err := os.Lstat(currentFullPath)
-		if err != nil {
-			errorResult = fmt.Errorf("Lstat(%q) error: %v", currentFullPath, err)
-			break
-		}
-		if stat.Mode()&os.ModeSymlink != 0 {
-			errorResult = fmt.Errorf("subpath %q is an unexpected symlink after EvalSymlinks", currentFullPath)
-			break
-		}
-
-		// go1.23 behavior change: https://github.com/golang/go/issues/63703#issuecomment-2535941458
-		if stat.Mode()&os.ModeIrregular != 0 {
-			errorResult = fmt.Errorf("subpath %q is an unexpected irregular file after EvalSymlinks", currentFullPath)
-			break
-		}
-
-		if !mount.PathWithinBase(currentFullPath, volumePath) {
-			errorResult = fmt.Errorf("SubPath %q not within volume path %q", currentFullPath, volumePath)
-			break
-		}
-	}
-
-	return fileHandles, errorResult
-}
-
-// unlockPath unlock directories
-func unlockPath(fileHandles []uintptr) {
-	if fileHandles != nil {
-		for _, handle := range fileHandles {
-			syscall.CloseHandle(syscall.Handle(handle))
-		}
-	}
-}
-
-// lockPath locks a directory or symlink, return handle, exec "syscall.CloseHandle(handle)" to unlock the path
-func lockPath(path string) (uintptr, error) {
-	if len(path) == 0 {
-		return uintptr(syscall.InvalidHandle), syscall.ERROR_FILE_NOT_FOUND
-	}
-	pathp, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return uintptr(syscall.InvalidHandle), err
-	}
-	access := uint32(syscall.GENERIC_READ)
-	sharemode := uint32(syscall.FILE_SHARE_READ)
-	createmode := uint32(syscall.OPEN_EXISTING)
-	flags := uint32(syscall.FILE_FLAG_BACKUP_SEMANTICS | syscall.FILE_FLAG_OPEN_REPARSE_POINT)
-	fd, err := syscall.CreateFile(pathp, access, sharemode, nil, createmode, flags, 0)
-	return uintptr(fd), err
-}
-
-// Lock all directories in subPath and check they're not symlinks.
-func (sp *subpath) PrepareSafeSubpath(subPath Subpath) (newHostPath string, cleanupAction func(), err error) {
-	handles, err := lockAndCheckSubPath(subPath.VolumePath, subPath.Path)
-
-	// Unlock the directories when the container starts
-	cleanupAction = func() {
-		unlockPath(handles)
-	}
-	return subPath.Path, cleanupAction, err
+// PrepareSafeSubpath resolves the subpath without letting Windows follow any
+// link inside the volume, and creates missing directories. The returned path
+// has no links below the volume root, and every component stays locked until
+// cleanupAction runs, so the runtime opens exactly what was validated.
+func (sp *subpath) PrepareSafeSubpath(subPath Subpath) (string, func(), error) {
+	path, handles, err := resolveSubpath(subPath.VolumePath, subPath.Path)
+	return path, func() { closeHandles(handles) }, err
 }
 
 // No bind-mounts for subpaths are necessary on Windows
@@ -267,129 +63,224 @@ func (sp *subpath) CleanSubPaths(podDir string, volumeName string) error {
 	return nil
 }
 
-// SafeMakeDir makes sure that the created directory does not escape given base directory mis-using symlinks.
+// SafeMakeDir creates subdir within base without following links that escape it.
 func (sp *subpath) SafeMakeDir(subdir string, base string, perm os.FileMode) error {
-	realBase, err := evalSymlink(base)
-	if err != nil {
-		return fmt.Errorf("error resolving symlinks in %s: %s", base, err)
-	}
-
-	realFullPath := filepath.Join(realBase, subdir)
-	return doSafeMakeDir(realFullPath, realBase, perm)
-}
-
-func doSafeMakeDir(pathname string, base string, perm os.FileMode) error {
-	klog.V(4).Infof("Creating directory %q within base %q", pathname, base)
-
-	if !mount.PathWithinBase(pathname, base) {
-		return fmt.Errorf("path %s is outside of allowed base %s", pathname, base)
-	}
-
-	// Quick check if the directory already exists
-	s, err := os.Stat(pathname)
-	if err == nil {
-		// Path exists
-		if s.IsDir() {
-			// The directory already exists. It can be outside of the parent,
-			// but there is no race-proof check.
-			klog.V(4).Infof("Directory %s already exists", pathname)
-			return nil
-		}
-		return &os.PathError{Op: "mkdir", Path: pathname, Err: syscall.ENOTDIR}
-	}
-
-	// Find all existing directories
-	existingPath, toCreate, err := findExistingPrefix(base, pathname)
-	if err != nil {
-		return fmt.Errorf("error opening directory %s: %s", pathname, err)
-	}
-	if len(toCreate) == 0 {
-		return nil
-	}
-
-	// Ensure the existing directory is inside allowed base
-	fullExistingPath, err := evalSymlink(existingPath)
-	if err != nil {
-		return fmt.Errorf("error opening existing directory %s: %s", existingPath, err)
-	}
-	fullBasePath, err := evalSymlink(base)
-	if err != nil {
-		return fmt.Errorf("cannot read link %s: %s", base, err)
-	}
-	if !mount.PathWithinBase(fullExistingPath, fullBasePath) {
-		return fmt.Errorf("path %s is outside of allowed base %s", fullExistingPath, err)
-	}
-
-	// lock all intermediate directories from fullBasePath to fullExistingPath (top to bottom)
-	fileHandles, err := lockAndCheckSubPathWithoutSymlink(fullBasePath, fullExistingPath)
-	defer unlockPath(fileHandles)
+	path, handles, err := resolveSubpath(base, filepath.Join(base, subdir))
+	defer closeHandles(handles)
 	if err != nil {
 		return err
 	}
-
-	klog.V(4).Infof("%q already exists, %q to create", fullExistingPath, filepath.Join(toCreate...))
-	currentPath := fullExistingPath
-	// create the directories one by one, making sure nobody can change
-	// created directory into symlink by lock that directory immediately
-	for _, dir := range toCreate {
-		currentPath = filepath.Join(currentPath, dir)
-		klog.V(4).Infof("Creating %s", dir)
-		if err := os.Mkdir(currentPath, perm); err != nil {
-			return fmt.Errorf("cannot create directory %s: %w", currentPath, err)
-		}
-		handle, err := lockPath(currentPath)
-		if err != nil {
-			return fmt.Errorf("cannot lock path %s: %s", currentPath, err)
-		}
-		defer syscall.CloseHandle(syscall.Handle(handle))
-		// make sure newly created directory does not contain symlink after lock
-		stat, err := os.Lstat(currentPath)
-		if err != nil {
-			return fmt.Errorf("Lstat(%q) error: %v", currentPath, err)
-		}
-		if stat.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("subpath %q is an unexpected symlink after Mkdir", currentPath)
-		}
-		// go1.23 behavior change: https://github.com/golang/go/issues/63703#issuecomment-2535941458
-		if stat.Mode()&os.ModeIrregular != 0 {
-			return fmt.Errorf("subpath %q is an unexpected irregular file after Mkdir", currentPath)
-		}
+	info, err := os.Stat(path)
+	if err != nil {
+		return err
 	}
-
+	if !info.IsDir() {
+		return fmt.Errorf("%q is not a directory", path)
+	}
 	return nil
 }
 
-// findExistingPrefix finds prefix of pathname that exists. In addition, it
-// returns list of remaining directories that don't exist yet.
-func findExistingPrefix(base, pathname string) (string, []string, error) {
-	rel, err := filepath.Rel(base, pathname)
+// resolveSubpath opens each component of hostPath relative to its parent
+// handle, never following a reparse point. A link's target is validated as
+// text and walked again from the volume root, so an attacker-controlled
+// target is never opened by name; doing so could reach a remote share and
+// leak the node's credentials. The volume root itself is trusted and may be
+// a link, e.g. to a CSI staging mount point.
+// Callers must close the returned handles, even on error.
+func resolveSubpath(volumePath, hostPath string) (string, []windows.Handle, error) {
+	rel, err := filepath.Rel(volumePath, hostPath)
+	if err == nil {
+		err = checkLocal(rel)
+	}
 	if err != nil {
-		return base, nil, err
+		return "", nil, fmt.Errorf("invalid subpath %q in volume %q: %w", hostPath, volumePath, err)
+	}
+	root, err := openVolume(volumePath)
+	if err != nil {
+		return "", nil, fmt.Errorf("cannot open volume %q: %w", volumePath, err)
+	}
+	handles := []windows.Handle{root}
+	// Absolute link targets may name the volume by either path.
+	bases := []string{volumePath}
+	if evaluated, err := filepath.EvalSymlinks(volumePath); err == nil {
+		bases = append(bases, evaluated)
+	} else {
+		// Not fatal: without the alias, links naming it are rejected, not followed.
+		klog.V(4).InfoS("Cannot resolve volume path; absolute links must name it directly", "path", volumePath, "err", err)
 	}
 
-	if mount.StartsWithBackstep(rel) {
-		return base, nil, fmt.Errorf("pathname(%s) is not within base(%s)", pathname, base)
-	}
-
-	if rel == "." {
-		// base and pathname are equal
-		return pathname, []string{}, nil
-	}
-
-	dirs := strings.Split(rel, string(filepath.Separator))
-
-	var parent string
-	currentPath := base
-	for i, dir := range dirs {
-		parent = currentPath
-		currentPath = filepath.Join(parent, dir)
-		if _, err := os.Lstat(currentPath); err != nil {
-			if os.IsNotExist(err) {
-				return parent, dirs[i:], nil
+	var resolved []string
+	parent := root
+	pending := strings.Split(rel, `\`)
+	for links := 0; len(pending) > 0; {
+		name := pending[0]
+		pending = pending[1:]
+		if name == "." {
+			continue
+		}
+		path := filepath.Join(volumePath, filepath.Join(resolved...), name)
+		h, info, err := openAt(parent, name)
+		if err != nil {
+			return "", handles, fmt.Errorf("cannot open %q: %w", path, err)
+		}
+		handles = append(handles, h)
+		// Other reparse points, e.g. deduplicated or cloud files, are not links.
+		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 && info.ReparseTag&nameSurrogate != 0 {
+			if links++; links > maxLinks {
+				return "", handles, fmt.Errorf("too many links in subpath %q", hostPath)
 			}
-			return base, nil, err
+			target, err := linkTarget(h, filepath.Join(resolved...), bases)
+			if err != nil {
+				return "", handles, fmt.Errorf("unsafe link %q: %w", path, err)
+			}
+			// The target is walked again from the root, so only the handles on
+			// that walk protect the returned path.
+			closeHandles(handles[1:])
+			handles = handles[:1]
+			pending = append(strings.Split(target, `\`), pending...)
+			resolved, parent = nil, root
+			continue
+		}
+		if len(pending) > 0 && info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
+			return "", handles, fmt.Errorf("%q is not a directory", path)
+		}
+		resolved, parent = append(resolved, name), h
+	}
+	return filepath.Join(volumePath, filepath.Join(resolved...)), handles, nil
+}
+
+// checkLocal rejects paths that escape their base, or that Win32 would
+// reinterpret when the runtime opens the returned path by name: reserved
+// device names, streams, and trailing dots or spaces.
+func checkLocal(rel string) error {
+	if !filepath.IsLocal(rel) {
+		return fmt.Errorf("%q is not a local path", rel)
+	}
+	for _, name := range strings.Split(rel, `\`) {
+		if name != "." && strings.TrimRight(name, ". ") != name {
+			return fmt.Errorf("ambiguous path component %q", name)
 		}
 	}
+	return nil
+}
 
-	return pathname, []string{}, nil
+// openVolume opens the trusted volume root, following links so that a mount
+// point yields the mounted volume rather than the directory it is mounted on.
+func openVolume(path string) (windows.Handle, error) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	return windows.CreateFile(p, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+}
+
+// fileAttributeTagInfo is FILE_ATTRIBUTE_TAG_INFO, not exported by x/sys/windows.
+type fileAttributeTagInfo struct {
+	FileAttributes uint32
+	ReparseTag     uint32
+}
+
+// openAt opens name in parent without following a reparse point, creating a
+// directory if it does not exist. Sharing only reads keeps the entry from
+// being renamed, deleted or turned into a link while the handle is open.
+func openAt(parent windows.Handle, name string) (windows.Handle, *fileAttributeTagInfo, error) {
+	h, err := ntCreateFile(parent, name, windows.FILE_OPEN, 0)
+	if err == windows.STATUS_OBJECT_NAME_NOT_FOUND {
+		h, err = ntCreateFile(parent, name, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
+	}
+	if err != nil {
+		return windows.InvalidHandle, nil, err
+	}
+	var info fileAttributeTagInfo
+	if err := windows.GetFileInformationByHandleEx(h, windows.FileAttributeTagInfo, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		windows.CloseHandle(h)
+		return windows.InvalidHandle, nil, err
+	}
+	return h, &info, nil
+}
+
+func ntCreateFile(parent windows.Handle, name string, disposition, options uint32) (windows.Handle, error) {
+	objectName, err := windows.NewNTUnicodeString(name)
+	if err != nil {
+		return windows.InvalidHandle, err
+	}
+	attrs := &windows.OBJECT_ATTRIBUTES{
+		Length:        uint32(unsafe.Sizeof(windows.OBJECT_ATTRIBUTES{})),
+		RootDirectory: parent,
+		ObjectName:    objectName,
+		Attributes:    windows.OBJ_CASE_INSENSITIVE,
+	}
+	var h windows.Handle
+	err = windows.NtCreateFile(&h, windows.FILE_GENERIC_READ, attrs, &windows.IO_STATUS_BLOCK{}, nil,
+		windows.FILE_ATTRIBUTE_NORMAL, windows.FILE_SHARE_READ, disposition,
+		options|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_OPEN_FOR_BACKUP_INTENT|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
+	return h, err
+}
+
+// linkTarget returns the target of the open link h relative to the volume
+// root. Only relative targets and local drive paths are allowed, so UNC,
+// device and volume GUID targets are rejected in any letter case. The data is
+// read from h because os.Readlink reopens the link and may open its target.
+func linkTarget(h windows.Handle, parent string, bases []string) (string, error) {
+	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
+	var n uint32
+	if err := windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buf[0], uint32(len(buf)), &n, nil); err != nil {
+		return "", err
+	}
+	target, relative, err := decodeReparsePoint(buf[:n])
+	if err != nil {
+		return "", err
+	}
+	if relative {
+		if target == "" || filepath.VolumeName(target) != "" || os.IsPathSeparator(target[0]) {
+			return "", fmt.Errorf("unsupported relative target %q", target)
+		}
+		rel := filepath.Join(parent, target)
+		return rel, checkLocal(rel)
+	}
+	abs, ok := strings.CutPrefix(target, `\??\`)
+	if !ok || len(filepath.VolumeName(abs)) != 2 || !filepath.IsAbs(abs) {
+		return "", fmt.Errorf("target %q is not a local path", target)
+	}
+	for _, base := range bases {
+		if rel, err := filepath.Rel(base, abs); err == nil && checkLocal(rel) == nil {
+			return rel, nil
+		}
+	}
+	return "", fmt.Errorf("target %q is outside the volume", abs)
+}
+
+// decodeReparsePoint returns the substitute name of a symlink or junction
+// REPARSE_DATA_BUFFER, and whether it is relative to the link's directory.
+func decodeReparsePoint(b []byte) (string, bool, error) {
+	if len(b) < 20 {
+		return "", false, errors.New("truncated reparse data")
+	}
+	pathBuffer, relative := 16, false
+	switch tag := binary.LittleEndian.Uint32(b); tag {
+	case windows.IO_REPARSE_TAG_MOUNT_POINT:
+	case windows.IO_REPARSE_TAG_SYMLINK:
+		pathBuffer = 20
+		relative = binary.LittleEndian.Uint32(b[16:])&symlinkFlagRelative != 0
+	default:
+		return "", false, fmt.Errorf("unsupported reparse tag %#x", tag)
+	}
+	start := pathBuffer + int(binary.LittleEndian.Uint16(b[8:]))
+	end := start + int(binary.LittleEndian.Uint16(b[10:]))
+	if end > len(b) {
+		return "", false, errors.New("truncated reparse data")
+	}
+	name := make([]uint16, (end-start)/2)
+	for i := range name {
+		name[i] = binary.LittleEndian.Uint16(b[start+2*i:])
+	}
+	return string(utf16.Decode(name)), relative, nil
+}
+
+func closeHandles(handles []windows.Handle) {
+	for _, h := range handles {
+		windows.CloseHandle(h)
+	}
 }
