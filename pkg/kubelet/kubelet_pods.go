@@ -371,11 +371,28 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 				return nil, cleanupAction, err
 			}
 
+			// Docker Volume Mounts fail on Windows if it is not of the form C:/.
+			// Do this before the subpath checks so they check the path that is mounted.
+			if hostPath != "" && volumeutil.IsWindowsLocalPath(runtime.GOOS, hostPath) {
+				hostPath = volumeutil.MakeAbsolutePath(runtime.GOOS, hostPath)
+			}
+
 			if subPath != "" {
 				volumePath := hostPath
 				hostPath = filepath.Join(volumePath, subPath)
 
-				if subPathExists, err := hu.PathExists(hostPath); err != nil {
+				if runtime.GOOS == "windows" {
+					// Skip the existence check and SafeMakeDir below on Windows.
+					// PathExists follows every link in hostPath, and the subPath
+					// part is controlled by the pod. A link to a UNC path such as
+					// \\attacker\share makes Windows connect to that share and send
+					// the node's credentials before any validation can reject it.
+					// PrepareSafeSubpath below does this work safely instead: it
+					// walks from the volume root without following links, rejects
+					// links that leave the volume, and creates missing directories.
+					// The permission bits SafeMakeDir would apply are ignored on
+					// Windows, so nothing is lost.
+				} else if subPathExists, err := hu.PathExists(hostPath); err != nil {
 					logger.Error(nil, "Could not determine if subPath exists, will not attempt to change its permissions", "path", hostPath)
 				} else if !subPathExists {
 					// Create the sub path now because if it's auto-created later when referenced, it may have an
@@ -412,11 +429,6 @@ func makeMounts(logger klog.Logger, pod *v1.Pod, podDir string, container *v1.Co
 					logger.Error(nil, "Failed to prepare subPath for volumeMount of the container", "containerName", container.Name, "volumeMountName", mount.Name)
 					return nil, cleanupAction, fmt.Errorf("failed to prepare subPath for volumeMount %q of container %q", mount.Name, container.Name)
 				}
-			}
-
-			// Docker Volume Mounts fail on Windows if it is not of the form C:/
-			if hostPath != "" && volumeutil.IsWindowsLocalPath(runtime.GOOS, hostPath) {
-				hostPath = volumeutil.MakeAbsolutePath(runtime.GOOS, hostPath)
 			}
 		}
 
