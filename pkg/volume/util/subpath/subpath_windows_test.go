@@ -20,11 +20,14 @@ package subpath
 
 import (
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf16"
 
@@ -147,6 +150,36 @@ func TestPrepareSafeSubpathLocks(t *testing.T) {
 	require.NoError(t, os.Remove(path))
 }
 
+func TestPrepareSafeSubpathConcurrentCreate(t *testing.T) {
+	// Pods sharing a volume can start together and create the same missing
+	// directories. Losing that race must not fail the container.
+	const callers = 8
+	base := t.TempDir()
+	for round := range 20 {
+		path := filepath.Join(base, strconv.Itoa(round), "a", "b")
+		start := make(chan struct{})
+		errs := make(chan error, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Go(func() {
+				<-start
+				got, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: path})
+				t.Cleanup(cleanup)
+				if err == nil && got != path {
+					err = fmt.Errorf("got path %q, want %q", got, path)
+				}
+				errs <- err
+			})
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.NoError(t, err)
+		}
+	}
+}
+
 func TestPrepareSafeSubpathAtomicWriterLayout(t *testing.T) {
 	// ConfigMap, Secret and projected volumes look like this; see AtomicWriter.
 	base := t.TempDir()
@@ -216,7 +249,9 @@ func TestPrepareSafeSubpathReparsePoints(t *testing.T) {
 		buf := make([]byte, 24)
 		binary.LittleEndian.PutUint32(buf, 0x00000123)
 		buf[8] = 1 // non-zero GUID
-		return windows.DeviceIoControl(h, code, &buf[0], uint32(len(buf)), nil, 0, nil, nil)
+		// Synchronous DeviceIoControl writes lpBytesReturned even with no output.
+		var n uint32
+		return windows.DeviceIoControl(h, code, &buf[0], uint32(len(buf)), nil, 0, &n, nil)
 	}
 	require.NoError(t, setReparsePoint(windows.FSCTL_SET_REPARSE_POINT))
 	// Runs after the handles are closed; TempDir may not delete unknown tags.

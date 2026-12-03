@@ -54,8 +54,10 @@ func New(mount.Interface) Interface {
 
 // PrepareSafeSubpath resolves the subpath without letting Windows follow any
 // link inside the volume, and creates missing directories. The returned path
-// has no links below the volume root, and every component stays locked until
-// cleanupAction runs, so the runtime opens exactly what was validated.
+// has no links below the volume root, and its components stay open until
+// cleanupAction runs, so they cannot be renamed or deleted before the runtime
+// opens the path. An empty last component can still be turned into a link in
+// that time; see openAt.
 func (sp *subpath) PrepareSafeSubpath(subPath Subpath) (string, func(), error) {
 	path, handles, err := resolveSubpath(subPath.VolumePath, subPath.Path)
 	return path, func() { closeHandles(handles) }, err
@@ -207,11 +209,20 @@ type fileAttributeTagInfo struct {
 
 // openAt opens name in parent without following a reparse point, creating a
 // directory if it does not exist. Sharing only reads keeps the entry from
-// being renamed, deleted or turned into a link while the handle is open.
+// being renamed or deleted while the handle is open, but not from becoming a
+// link: share modes do not apply to opens for attribute access only, and
+// FSCTL_SET_REPARSE_POINT needs only FILE_WRITE_ATTRIBUTES. Only an empty
+// directory or empty file can become a symlink or junction, and each component
+// resolveSubpath keeps open contains the next, so only the last is exposed.
 func openAt(parent windows.Handle, name string) (windows.Handle, *fileAttributeTagInfo, error) {
 	h, err := ntCreateFile(parent, name, windows.FILE_OPEN, 0)
 	if err == windows.STATUS_OBJECT_NAME_NOT_FOUND {
 		h, err = ntCreateFile(parent, name, windows.FILE_CREATE, windows.FILE_DIRECTORY_FILE)
+		if err == windows.STATUS_OBJECT_NAME_COLLISION {
+			// Created concurrently, e.g. by another pod sharing the volume.
+			// Open it like any existing entry; the caller validates it.
+			h, err = ntCreateFile(parent, name, windows.FILE_OPEN, 0)
+		}
 	}
 	if err != nil {
 		return windows.InvalidHandle, nil, err

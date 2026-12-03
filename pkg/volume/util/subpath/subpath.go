@@ -26,7 +26,9 @@ type Interface interface {
 
 	// PrepareSafeSubpath does everything that's necessary to prepare a subPath
 	// that's 1) inside given volumePath and 2) immutable after this call.
-	// On Windows, this also creates missing subpath directories during traversal.
+	// On Windows, this also creates missing subpath directories during traversal,
+	// and 2) does not hold for an empty last component, which can still be
+	// turned into a link before the runtime opens it.
 	//
 	// newHostPath - location of prepared subPath. It should be used instead of
 	// hostName when running the container.
