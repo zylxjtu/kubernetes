@@ -3416,9 +3416,6 @@ func TestRetryPendingAllocationsInfeasibleMetric(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.skipCustomRejector && goruntime.GOOS == "windows" {
-				t.Skip("InPlacePodVerticalScaling is not currently supported for Windows")
-			}
 			setDynamicContainersGate(t, true)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodLevelResourcesVerticalScaling, true)
 			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScalingMemoryBackedVolumes, !tc.disableVolumeGate)
@@ -3451,11 +3448,19 @@ func TestRetryPendingAllocationsInfeasibleMetric(t *testing.T) {
 			require.True(t, allocationManager.(*manager).statusManager.IsPodResizeInfeasible(pod.UID), "infeasible")
 			expectedMetrics := ""
 			if tc.expectedSeries != "" {
+				expectedSeries := tc.expectedSeries
+				if goruntime.GOOS == "windows" {
+					reason := "TestInfeasible"
+					if tc.skipCustomRejector {
+						reason = "memory_volume_resize_gate_off"
+					}
+					expectedSeries = strings.Replace(expectedSeries, `reason_detail="`+reason+`"`, `reason_detail="windows"`, 1)
+				}
 				expectedMetrics = fmt.Sprintf(`
 				# HELP kubelet_pod_infeasible_resizes_total [ALPHA] Number of infeasible resizes for pods. Labels 'container_resources' and 'pod_resources' report whether the resize changes container-level and pod-level spec resources, respectively.
 				# TYPE kubelet_pod_infeasible_resizes_total counter
 				%s
-				`, tc.expectedSeries)
+				`, expectedSeries)
 			}
 			assert.NoError(t, testutil.GatherAndCompare(
 				legacyregistry.DefaultGatherer, strings.NewReader(expectedMetrics), "kubelet_pod_infeasible_resizes_total",
