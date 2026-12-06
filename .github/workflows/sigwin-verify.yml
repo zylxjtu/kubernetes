@@ -1,0 +1,64 @@
+name: SIG Windows verify
+
+# Runs SIG Windows' own unit-test script on a GitHub-hosted Windows Server 2022 runner,
+# the same OS as ci-kubernetes-unit-windows-master.
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number in this repo; empty tests sigwin-ci-base itself
+        required: false
+      packages:
+        description: Space-separated packages, as the CI script takes them
+        required: true
+        default: ./pkg/kubelet/allocation/...
+      count:
+        description: go test -count for every package
+        default: "1"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-unit:
+    runs-on: windows-2022
+    timeout-minutes: 240
+    env:
+      # D: has more free space than C: on hosted Windows runners.
+      GOCACHE: D:\gocache
+      GOMODCACHE: D:\gomodcache
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          repository: kubernetes-sigs/windows-testing
+          path: windows-testing
+      - name: Read the Go version from sigwin-ci-base
+        shell: bash
+        run: curl -fsSL "https://raw.githubusercontent.com/${{ github.repository }}/sigwin-ci-base/.go-version" > "$RUNNER_TEMP/go-version"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/go-version
+          cache: false
+      - name: Run SIG Windows unit tests
+        shell: pwsh
+        env:
+          PR: ${{ inputs.pr }}
+          PACKAGES: ${{ inputs.packages }}
+          COUNT: ${{ inputs.count }}
+        run: |
+          # go applies GOFLAGS only to commands that know the flag, so -count reaches go test alone.
+          $env:GOFLAGS = "-count=$env:COUNT"
+          $params = @{
+            repoOrg      = "${{ github.repository_owner }}"
+            repoName     = "${{ github.event.repository.name }}"
+            pullBaseRef  = "sigwin-ci-base"
+            testPackages = @($env:PACKAGES -split '\s+' | Where-Object { $_ })
+          }
+          if ($env:PR) { $params.pullRequestNo = $env:PR }
+          & ./windows-testing/scripts/k8s_unit_windows.ps1 @params
+          exit $LASTEXITCODE
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-unit-logs
+          path: C:/Logs/
