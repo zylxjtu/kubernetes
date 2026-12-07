@@ -9,9 +9,9 @@ on:
         description: Pull request number in this repo; empty tests sigwin-ci-base itself
         required: false
       packages:
-        description: Space-separated packages, as the CI script takes them
-        required: true
-        default: ./pkg/kubelet/allocation/...
+        description: Space-separated packages, as the CI script takes them; empty runs the full suite like CI
+        required: false
+        default: ""
       count:
         description: go test -count for every package
         default: "1"
@@ -22,12 +22,16 @@ permissions:
 jobs:
   windows-unit:
     runs-on: windows-2022
-    timeout-minutes: 240
-    env:
-      # D: has more free space than C: on hosted Windows runners.
-      GOCACHE: D:\gocache
-      GOMODCACHE: D:\gomodcache
+    timeout-minutes: 350
     steps:
+      - name: Put the Go caches on the drive with the most free space
+        shell: pwsh
+        run: |
+          $drives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 }
+          $drives | Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          $best = ($drives | Sort-Object Free -Descending | Select-Object -First 1).Name
+          "GOCACHE=${best}:\gocache", "GOMODCACHE=${best}:\gomodcache" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Go caches on ${best}:"
       - uses: actions/checkout@v6
         with:
           repository: kubernetes-sigs/windows-testing
@@ -57,6 +61,18 @@ jobs:
           if ($env:PR) { $params.pullRequestNo = $env:PR }
           & ./windows-testing/scripts/k8s_unit_windows.ps1 @params
           exit $LASTEXITCODE
+      - name: Report disk usage
+        if: always()
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } |
+            Format-Table Name, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}
+          foreach ($dir in @($env:GOCACHE, $env:GOMODCACHE, 'C:\kubernetes')) {
+            if (Test-Path $dir) {
+              $gb = [math]::Round(((Get-ChildItem $dir -Recurse -Force -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)/1GB, 1)
+              Write-Host "${dir}: ${gb} GB"
+            }
+          }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
