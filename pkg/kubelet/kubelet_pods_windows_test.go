@@ -19,6 +19,7 @@ package kubelet
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -171,11 +172,14 @@ func (hu *subpathStatHostUtil) PathExists(path string) (bool, error) {
 
 func TestMakeMountsWindowsSubpath(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		file bool
+		name      string
+		file      bool
+		link      string // makes the subpath's parent a link to this target
+		wantError string
 	}{
 		{name: "missing directory"},
 		{name: "existing file", file: true},
+		{name: "UNC link", link: `\\127.0.0.1\share`, wantError: "failed to prepare subPath"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			logger, _ := ktesting.NewTestContext(t)
@@ -184,6 +188,12 @@ func TestMakeMountsWindowsSubpath(t *testing.T) {
 			if test.file {
 				require.NoError(t, os.Mkdir(filepath.Join(base, "nested"), 0755))
 				require.NoError(t, os.WriteFile(filepath.Join(base, sub), nil, 0644))
+			}
+			if test.link != "" {
+				// Unlike os.Symlink, mklink does not stat the target, so the
+				// share is never contacted.
+				out, err := exec.Command("cmd", "/c", "mklink", "/D", filepath.Join(base, "nested"), test.link).CombinedOutput()
+				require.NoError(t, err, string(out))
 			}
 			hu := &subpathStatHostUtil{HostUtils: hostutil.NewHostUtil()}
 			container := &v1.Container{
@@ -199,8 +209,12 @@ func TestMakeMountsWindowsSubpath(t *testing.T) {
 				"test", "", nil, volumes, hu, subpath.New(nil), nil, false, nil)
 			require.NotNil(t, cleanup)
 			defer cleanup()
-			require.NoError(t, err)
 			require.False(t, hu.statCalled, "existence must be checked only during safe traversal")
+			if test.wantError != "" {
+				require.ErrorContains(t, err, test.wantError)
+				return
+			}
+			require.NoError(t, err)
 			require.Len(t, mounts, 1)
 			require.Equal(t, filepath.Join(base, sub), mounts[0].HostPath)
 			info, err := os.Stat(mounts[0].HostPath)

@@ -254,16 +254,23 @@ func ntCreateFile(parent windows.Handle, name string, disposition, options uint3
 }
 
 // linkTarget returns the target of the open link h relative to the volume
-// root. Only relative targets and local drive paths are allowed, so UNC,
-// device and volume GUID targets are rejected in any letter case. The data is
-// read from h because os.Readlink reopens the link and may open its target.
+// root; see parseLinkTarget. The data is read from h because os.Readlink
+// reopens the link and may open its target.
 func linkTarget(h windows.Handle, parent string, bases []string) (string, error) {
 	buf := make([]byte, windows.MAXIMUM_REPARSE_DATA_BUFFER_SIZE)
 	var n uint32
 	if err := windows.DeviceIoControl(h, windows.FSCTL_GET_REPARSE_POINT, nil, 0, &buf[0], uint32(len(buf)), &n, nil); err != nil {
 		return "", err
 	}
-	target, relative, err := decodeReparsePoint(buf[:n])
+	return parseLinkTarget(buf[:n], parent, bases)
+}
+
+// parseLinkTarget returns the target of a symlink or junction
+// REPARSE_DATA_BUFFER relative to the volume root, given the link's directory
+// relative to it. Only relative targets and local drive paths are allowed, so
+// UNC, device and volume GUID targets are rejected in any letter case.
+func parseLinkTarget(b []byte, parent string, bases []string) (string, error) {
+	target, relative, err := decodeReparsePoint(b)
 	if err != nil {
 		return "", err
 	}

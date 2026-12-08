@@ -42,6 +42,22 @@ func mklink(t *testing.T, flag, link, target string) {
 	require.NoError(t, err, string(out))
 }
 
+// setJunction creates link as a junction to target, unchecked. mklink /J
+// refuses UNC targets, but a pod needs no privilege to set one directly.
+func setJunction(t *testing.T, link, target string) {
+	t.Helper()
+	require.NoError(t, os.Mkdir(link, 0755))
+	p, err := windows.UTF16PtrFromString(link)
+	require.NoError(t, err)
+	h, err := windows.CreateFile(p, windows.GENERIC_WRITE, 0, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	require.NoError(t, err)
+	defer windows.CloseHandle(h)
+	b := encodeReparsePoint(windows.IO_REPARSE_TAG_MOUNT_POINT, 0, target)
+	var n uint32
+	require.NoError(t, windows.DeviceIoControl(h, windows.FSCTL_SET_REPARSE_POINT, &b[0], uint32(len(b)), nil, 0, &n, nil))
+}
+
 func TestPrepareSafeSubpath(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -49,6 +65,7 @@ func TestPrepareSafeSubpath(t *testing.T) {
 		link      string // created as `mklink /D` (or /J) link -> target
 		target    string // $BASE and $OUT are replaced
 		junction  bool
+		rawTarget bool // created with setJunction instead of mklink
 		want      string
 		wantFile  bool
 		wantError string
@@ -66,6 +83,7 @@ func TestPrepareSafeSubpath(t *testing.T) {
 		{name: "UNC link", path: `l\child`, link: "l", target: `\\127.0.0.1\share`, wantError: "not a local path"},
 		{name: "device UNC link", path: "l", link: "l", target: `\\?\UNC\127.0.0.1\share`, wantError: "not a local path"},
 		{name: "lowercase device UNC link", path: "l", link: "l", target: `\\?\unc\127.0.0.1\share`, wantError: "not a local path"},
+		{name: "UNC junction", path: `l\child`, link: "l", target: `\??\UNC\127.0.0.1\share`, rawTarget: true, wantError: "not a local path"},
 		{name: "link loop", path: "l", link: "l", target: "l", wantError: "too many links"},
 		{name: "escaping path", path: `..\out`, wantError: "not a local path"},
 		{name: "reserved name", path: "NUL", wantError: "not a local path"},
@@ -80,11 +98,15 @@ func TestPrepareSafeSubpath(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(base, "file"), nil, 0644))
 			if test.link != "" {
 				target := os.Expand(test.target, func(v string) string { return map[string]string{"BASE": base, "OUT": out}[v] })
-				flag := "/D"
-				if test.junction {
-					flag = "/J"
+				link := filepath.Join(base, test.link)
+				switch {
+				case test.rawTarget:
+					setJunction(t, link, target)
+				case test.junction:
+					mklink(t, "/J", link, target)
+				default:
+					mklink(t, "/D", link, target)
 				}
-				mklink(t, flag, filepath.Join(base, test.link), target)
 			}
 
 			path, cleanup, err := (&subpath{}).PrepareSafeSubpath(Subpath{VolumePath: base, Path: filepath.Join(base, test.path)})
@@ -292,9 +314,13 @@ func encodeReparsePoint(tag, flags uint32, target string) []byte {
 	if tag == windows.IO_REPARSE_TAG_SYMLINK {
 		pathBuffer = 20
 	}
+	// FSCTL_SET_REPARSE_POINT needs the data length, and the print name, here
+	// empty, after the NUL-terminated substitute name.
 	b := make([]byte, pathBuffer+2*len(name)+4)
 	binary.LittleEndian.PutUint32(b, tag)
+	binary.LittleEndian.PutUint16(b[4:], uint16(len(b)-8))
 	binary.LittleEndian.PutUint16(b[10:], uint16(2*len(name)))
+	binary.LittleEndian.PutUint16(b[12:], uint16(2*len(name)+2))
 	if tag == windows.IO_REPARSE_TAG_SYMLINK {
 		binary.LittleEndian.PutUint32(b[16:], flags)
 	}
@@ -332,4 +358,14 @@ func TestDecodeReparsePoint(t *testing.T) {
 	binary.LittleEndian.PutUint16(b[8:], 0xFFFF)
 	_, _, err = decodeReparsePoint(b)
 	require.ErrorContains(t, err, "truncated")
+}
+
+func TestParseLinkTarget(t *testing.T) {
+	// Joined to the link's directory, most of these would pass checkLocal,
+	// but none of them is relative to it.
+	for _, target := range []string{"", `\foo`, `/foo`, `c:\foo`, `\\127.0.0.1\share`} {
+		b := encodeReparsePoint(windows.IO_REPARSE_TAG_SYMLINK, symlinkFlagRelative, target)
+		_, err := parseLinkTarget(b, "dir", nil)
+		require.ErrorContains(t, err, "unsupported relative target", "target %q", target)
+	}
 }
